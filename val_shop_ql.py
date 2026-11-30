@@ -15,7 +15,7 @@ new Env('无畏契约每日商店')
                      多账号换行分隔；可加备注：备注@userId|tid
                      例：主号@123456789|AbCdEfGh...
     WS_FORCE_LOGIN   设为 1 则忽略已有凭证强制重新扫码，结果写回 auth.json
-    WS_AUTO_RELOGIN  设为 1 则凭证失效时自动发起扫码并把二维码推给你
+    WS_AUTO_RELOGIN  默认开启；凭证失效时自动发二维码。设 0 则只发提示文字
     WS_STORE_HISTORY 设为 0 则不写 shop_history.json
     QYWX_KEY         企业微信群机器人 key（支持 base64 图片直传）
     WECHAT_CORP_ID   企业微信应用：企业 ID    ┐
