@@ -1000,7 +1000,9 @@ def save_history(date, results):
 
 def main():
     force_login = env("WS_FORCE_LOGIN") == "1"
-    auto_relogin = env("WS_AUTO_RELOGIN") == "1"
+    # 默认开启：凭证失效时自动发二维码，省得手动清空凭证再跑一次。
+    # 想关掉（比如多账号时只想收到提示）设 WS_AUTO_RELOGIN=0。
+    auto_relogin = env("WS_AUTO_RELOGIN", "1") != "0"
 
     accounts = [] if force_login else parse_accounts(env("WS_AUTH"))
     if accounts:
@@ -1050,19 +1052,26 @@ def main():
             log("  %d. %s  ¥%s" % (idx, skin["name"], skin.get("price") or "-"))
         results.append({"name": label, "skins": skins})
 
-    # 失效账号：可选自动重新扫码
+    # 失效账号：自动重新扫码（默认开启）
     if need_relogin and auto_relogin:
-        log("检测到凭证失效，按 WS_AUTO_RELOGIN 发起扫码登录…")
+        log("检测到凭证失效，自动发起扫码登录（设 WS_AUTO_RELOGIN=0 可关闭）…")
         try:
             auth = qq_login()
             new_account = {"name": "主账号",
                            "userId": auth["userId"], "tid": auth["tid"]}
-            save_auth_file([new_account])
+            # 只替换失效的账号，保留其他账号凭证，避免多账号场景丢数据
+            kept = [a for a in accounts if a["name"] not in need_relogin]
+            merged = kept + [new_account]
+            save_auth_file(merged)
+
             skins = fetch_today_shop(new_account)
             log("重新登录后获取成功（%d 件）" % len(skins))
             for idx, skin in enumerate(skins, 1):
                 log("  %d. %s  ¥%s" % (idx, skin["name"], skin.get("price") or "-"))
-            results = [{"name": new_account["name"], "skins": skins}]
+
+            # 只替换失效账号对应的结果，保留其他账号已取到的数据
+            results = [r for r in results if r["name"] not in need_relogin]
+            results.append({"name": new_account["name"], "skins": skins})
             need_relogin = []
         except Exception as exc:
             log("重新扫码失败: %s" % exc)
@@ -1083,9 +1092,11 @@ def main():
     save_history(today, [r for r in results if r.get("skins")])
 
     title = "无畏契约商店 %s" % today
-    # 优先发图片卡片；发不出去（没配置 / 没字体 / 没 PIL）就退回文字。
+    # 只有在真拿到皮肤时才发图片卡片。
+    # 全是错误（比如凭证失效）时生成卡片没意义，直接走文字。
+    has_skins = any(r.get("skins") for r in results)
     sent_image = False
-    if env("WS_IMAGE", "1") != "0":
+    if has_skins and env("WS_IMAGE", "1") != "0":
         card = build_shop_card(today, results)
         if card:
             sent_image = send_image_any(card)
