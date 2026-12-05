@@ -871,7 +871,12 @@ def _exchange_token(http, login_data):
     tid = str(info.get("wt", ""))
     if not user_id or not tid:
         raise RuntimeError("凭证为空")
-    return {"userId": user_id, "tid": tid, "openid": login_data.get("openid", "")}
+    return {"userId": user_id, "tid": tid,
+            "openid": login_data.get("openid", ""),
+            # 留着重续期用：access_token 通常比 tid(wt) 活得久，
+            # 拿它可以直接换新 wt，不必重新扫码。
+            "access_token": login_data.get("access_token", ""),
+            "appid": str(login_data.get("appid") or "")}
 
 
 # ---------------------------------------------------------------- 商店
@@ -929,6 +934,49 @@ def fetch_today_shop(auth):
 
 # ---------------------------------------------------------------- 凭证存取
 
+def renew_tid(account):
+    """用保存的 openid/access_token 换一个新的 tid(wt)，不需要扫码。
+
+    tid 通常几天就失效，但 access_token 活得久得多。
+    续期成功返回新凭证 dict，失败返回 None（调用方再退回扫码）。
+    """
+    openid = account.get("openid") or ""
+    access_token = account.get("access_token") or ""
+    if not (openid and access_token):
+        log("缺少 openid/access_token，无法静默续期（旧版凭证需重扫一次）")
+        return None
+    try:
+        return _exchange_token(Http(), {
+            "openid": openid,
+            "access_token": access_token,
+            "appid": account.get("appid") or "",
+        })
+    except Exception as exc:
+        log("静默续期失败: %s" % exc)
+        return None
+
+
+def account_from_login(name, auth):
+    """把 login 返回的凭证整理成账号结构，带上续期所需字段。"""
+    acc = {"name": name, "userId": auth["userId"], "tid": auth["tid"]}
+    for key in ("openid", "access_token", "appid"):
+        if auth.get(key):
+            acc[key] = auth[key]
+    return acc
+
+
+def credential_age(account):
+    """凭证已经存了多久，返回可读字符串或 None。"""
+    saved = account.get("saved_at")
+    try:
+        secs = int(time.time()) - int(saved)
+    except (TypeError, ValueError):
+        return None
+    if secs < 0:
+        return None
+    return "%.1f 天" % (secs / 86400.0)
+
+
 def parse_accounts(raw):
     """解析 WS_AUTH：每行一个账号，支持 备注@userId|tid。"""
     accounts = []
@@ -961,14 +1009,25 @@ def load_auth_file():
     out = []
     for item in items:
         if isinstance(item, dict) and item.get("userId") and item.get("tid"):
-            out.append({"name": item.get("name") or "账号%d" % (len(out) + 1),
-                        "userId": str(item["userId"]), "tid": str(item["tid"])})
+            acc = {"name": item.get("name") or "账号%d" % (len(out) + 1),
+                   "userId": str(item["userId"]), "tid": str(item["tid"])}
+            for key in ("openid", "access_token", "appid", "saved_at"):
+                if item.get(key):
+                    acc[key] = item[key]
+            out.append(acc)
     return out
 
 
 def save_auth_file(accounts):
-    payload = [{"name": a["name"], "userId": a["userId"], "tid": a["tid"]}
-               for a in accounts]
+    payload = []
+    for a in accounts:
+        item = {"name": a["name"], "userId": a["userId"], "tid": a["tid"],
+                "saved_at": int(time.time())}
+        # 保留续期所需的字段，缺失就不写，避免存空值
+        for key in ("openid", "access_token", "appid"):
+            if a.get(key):
+                item[key] = a[key]
+        payload.append(item)
     try:
         AUTH_FILE.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1020,7 +1079,7 @@ def main():
             log("登录失败: %s" % exc)
             notify("无畏契约商店｜登录失败", str(exc))
             return 1
-        accounts = [{"name": "主账号", "userId": auth["userId"], "tid": auth["tid"]}]
+        accounts = [account_from_login("主账号", auth)]
         save_auth_file(accounts)
 
     today = time.strftime("%Y-%m-%d")
@@ -1033,7 +1092,37 @@ def main():
         try:
             skins = fetch_today_shop(account)
         except PermissionError as exc:
-            log("%s 凭证失效: %s" % (label, exc))
+            age = credential_age(account)
+            log("%s 凭证失效: %s%s" % (label, exc,
+                                     "（已用 %s）" % age if age else ""))
+            # 先试静默续期：tid 会过期，但 access_token 通常还活着
+            renewed = renew_tid(account)
+            if renewed:
+                log("%s 静默续期成功，无需扫码" % label)
+                account["tid"] = renewed["tid"]
+                if renewed.get("userId"):
+                    account["userId"] = renewed["userId"]
+                for key in ("openid", "access_token", "appid"):
+                    if renewed.get(key):
+                        account[key] = renewed[key]
+                try:
+                    skins = fetch_today_shop(account)
+                except Exception as retry_exc:
+                    log("%s 续期后仍失败: %s" % (label, retry_exc))
+                    need_relogin.append(label)
+                    results.append({"name": label, "error": str(retry_exc)})
+                    continue
+                # 续期成功，把新 tid 落到文件
+                renewed_accounts = [
+                    account if a["name"] == label else a for a in accounts]
+                save_auth_file(renewed_accounts)
+                log("%s 今日商店（%d 件）:" % (label, len(skins)))
+                for idx, skin in enumerate(skins, 1):
+                    log("  %d. %s  ¥%s"
+                        % (idx, skin["name"], skin.get("price") or "-"))
+                results.append({"name": label, "skins": skins})
+                continue
+
             need_relogin.append(label)
             results.append({"name": label, "error": str(exc)})
             continue
@@ -1057,8 +1146,7 @@ def main():
         log("检测到凭证失效，自动发起扫码登录（设 WS_AUTO_RELOGIN=0 可关闭）…")
         try:
             auth = qq_login()
-            new_account = {"name": "主账号",
-                           "userId": auth["userId"], "tid": auth["tid"]}
+            new_account = account_from_login("主账号", auth)
             # 只替换失效的账号，保留其他账号凭证，避免多账号场景丢数据
             kept = [a for a in accounts if a["name"] not in need_relogin]
             merged = kept + [new_account]

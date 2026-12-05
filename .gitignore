@@ -13,6 +13,20 @@ _probe*/
 __pycache__/
 *.pyc
 
+# 临时抓取的水印/响应文件（含面板 token，绝不能提交）
+.t
+.a.json
+.l.json
+.s.json
+.sub.json
+.d.json
+.c.json
+openapi.json
+_diag_*.py
+_push*.ps1
+_gh_*.ps1
+_credread.ps1
+
 # 编辑器
 .vscode/
 .idea/
